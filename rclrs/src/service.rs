@@ -78,7 +78,10 @@ where
     /// This handle is used to access the data that rcl holds for this service.
     handle: Arc<ServiceHandle>,
     /// This is the callback that will be executed each time a request arrives.
-    callback: Arc<Mutex<AnyServiceCallback<T, Scope::Payload>>>,
+    ///
+    /// This is [`None`] while the callback is running.
+    #[allow(clippy::type_complexity)]
+    callback: Arc<Mutex<Option<AnyServiceCallback<T, Scope::Payload>>>>,
     /// Holding onto this keeps the waiter for this service alive in the wait
     /// set of the executor.
     #[allow(unused)]
@@ -106,7 +109,7 @@ where
         commands: &Arc<WorkerCommands>,
     ) -> Result<Arc<Self>, RclrsError> {
         let ServiceOptions { name, qos } = options.into();
-        let callback = Arc::new(Mutex::new(callback));
+        let callback = Arc::new(Mutex::new(Some(callback)));
         // SAFETY: Getting a zero-initialized value is always safe.
         let mut rcl_service = unsafe { rcl_get_zero_initialized_service() };
         let type_support = <T as rosidl_runtime_rs::Service>::get_type_support()
@@ -215,7 +218,7 @@ impl<T: ServiceIDL> ServiceState<T, Node> {
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_callback<Args>(&self, callback: impl IntoNodeServiceCallback<T, Args>) {
         let callback = callback.into_node_service_callback();
-        *self.callback.lock().unwrap() = callback;
+        *self.callback.lock().unwrap() = Some(callback);
     }
 
     /// Set the callback of this service, replacing the callback that was
@@ -227,7 +230,7 @@ impl<T: ServiceIDL> ServiceState<T, Node> {
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_async_callback<Args>(&self, callback: impl IntoAsyncServiceCallback<T, Args>) {
         let callback = callback.into_async_service_callback();
-        *self.callback.lock().unwrap() = callback;
+        *self.callback.lock().unwrap() = Some(callback);
     }
 }
 
@@ -243,7 +246,7 @@ impl<T: ServiceIDL, Payload: 'static + Send + Sync> ServiceState<T, Worker<Paylo
         callback: impl IntoWorkerServiceCallback<T, Payload, Args>,
     ) {
         let callback = callback.into_worker_service_callback();
-        *self.callback.lock().unwrap() = callback;
+        *self.callback.lock().unwrap() = Some(callback);
     }
 }
 
@@ -279,7 +282,8 @@ impl<'a, T: IntoPrimitiveOptions<'a>> From<T> for ServiceOptions<'a> {
 
 struct ServiceExecutable<T: ServiceIDL, Scope: WorkScope> {
     handle: Arc<ServiceHandle>,
-    callback: Arc<Mutex<AnyServiceCallback<T, Scope::Payload>>>,
+    #[allow(clippy::type_complexity)]
+    callback: Arc<Mutex<Option<AnyServiceCallback<T, Scope::Payload>>>>,
     commands: Arc<WorkerCommands>,
 }
 
@@ -294,10 +298,17 @@ where
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
         ready.for_basic()?;
-        self.callback
-            .lock()
-            .unwrap()
-            .execute(&self.handle, payload, &self.commands)
+        // Run the callback without holding the lock, so that it can replace itself.
+        let Some(mut callback) = self.callback.lock().unwrap().take() else {
+            return Ok(());
+        };
+        let result = callback.execute(&self.handle, payload, &self.commands);
+
+        let mut slot = self.callback.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(callback);
+        }
+        result
     }
 
     fn kind(&self) -> crate::RclPrimitiveKind {
@@ -490,6 +501,103 @@ mod tests {
         use ros_env::test_msgs;
         assert_send::<Service<test_msgs::srv::Arrays>>();
         assert_sync::<Service<test_msgs::srv::Arrays>>();
+    }
+
+    /// Call the service until the callback that was swapped in answers. The
+    /// executor spins on its own thread so that a deadlock fails the test instead
+    /// of hanging it.
+    fn call_until_replaced(
+        mut executor: crate::Executor,
+        client: crate::Client<ros_env::test_msgs::srv::Empty>,
+    ) {
+        use ros_env::test_msgs::srv;
+        use std::{
+            sync::atomic::{AtomicBool, Ordering},
+            time::Duration,
+        };
+
+        std::thread::spawn(move || {
+            executor.spin(crate::SpinOptions::default().timeout(Duration::from_secs(10)))
+        });
+        let done = Arc::new(AtomicBool::new(false));
+        let start = std::time::Instant::now();
+        while !done.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            let done = Arc::clone(&done);
+            drop(
+                client
+                    .call_then(
+                        srv::Empty_Request::default(),
+                        move |response: srv::Empty_Response| {
+                            if response.structure_needs_at_least_one_member == REPLACED {
+                                done.store(true, Ordering::Release);
+                            }
+                        },
+                    )
+                    .unwrap(),
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Response value that only the swapped-in callback sends.
+    const REPLACED: u8 = 1;
+
+    #[test]
+    fn node_callback_can_replace_itself() -> Result<(), RclrsError> {
+        use crate::*;
+        use ros_env::test_msgs::srv;
+
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node(&format!("test_replace_service_{}", line!()))?;
+        let client = node.create_client::<srv::Empty>("test_replace_node_service")?;
+
+        let slot: Arc<Mutex<Option<Service<srv::Empty>>>> = Arc::default();
+        let inner_slot = Arc::clone(&slot);
+        let service = node.create_service::<srv::Empty, _>(
+            "test_replace_node_service",
+            move |_: srv::Empty_Request| {
+                if let Some(service) = &*inner_slot.lock().unwrap() {
+                    service.set_callback(|_: srv::Empty_Request| srv::Empty_Response {
+                        structure_needs_at_least_one_member: REPLACED,
+                    });
+                }
+                srv::Empty_Response::default()
+            },
+        )?;
+        *slot.lock().unwrap() = Some(service);
+
+        call_until_replaced(executor, client);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_callback_can_replace_itself() -> Result<(), RclrsError> {
+        use crate::*;
+        use ros_env::test_msgs::srv;
+
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node(&format!("test_replace_service_{}", line!()))?;
+        let client = node.create_client::<srv::Empty>("test_replace_worker_service")?;
+        let worker = node.create_worker(());
+
+        let slot: Arc<Mutex<Option<WorkerService<srv::Empty, ()>>>> = Arc::default();
+        let inner_slot = Arc::clone(&slot);
+        let service = worker.create_service::<srv::Empty, _>(
+            "test_replace_worker_service",
+            move |_: srv::Empty_Request| {
+                if let Some(service) = &*inner_slot.lock().unwrap() {
+                    service.set_worker_callback(|_: srv::Empty_Request| srv::Empty_Response {
+                        structure_needs_at_least_one_member: REPLACED,
+                    });
+                }
+                srv::Empty_Response::default()
+            },
+        )?;
+        *slot.lock().unwrap() = Some(service);
+
+        call_until_replaced(executor, client);
+        Ok(())
     }
 
     #[test]
