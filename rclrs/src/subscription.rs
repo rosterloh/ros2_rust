@@ -83,7 +83,10 @@ where
     ///
     /// Holding onto this sender will keep the subscription task alive. Once
     /// this sender is dropped, the subscription task will end itself.
-    callback: Arc<Mutex<AnySubscriptionCallback<T, Scope::Payload>>>,
+    ///
+    /// This is [`None`] while the callback is running.
+    #[allow(clippy::type_complexity)]
+    callback: Arc<Mutex<Option<AnySubscriptionCallback<T, Scope::Payload>>>>,
     /// Holding onto this keeps the waiter for this subscription alive in the
     /// wait set of the executor.
     #[allow(unused)]
@@ -132,7 +135,7 @@ where
         commands: &Arc<WorkerCommands>,
     ) -> Result<Arc<Self>, RclrsError> {
         let SubscriptionOptions { topic, qos } = options.into();
-        let callback = Arc::new(Mutex::new(callback));
+        let callback = Arc::new(Mutex::new(Some(callback)));
 
         // SAFETY: Getting a zero-initialized value is always safe.
         let mut rcl_subscription = unsafe { rcl_get_zero_initialized_subscription() };
@@ -201,7 +204,7 @@ impl<T: Message> SubscriptionState<T, Node> {
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_callback<Args>(&self, callback: impl IntoNodeSubscriptionCallback<T, Args>) {
         let callback = callback.into_node_subscription_callback();
-        *self.callback.lock().unwrap() = callback;
+        *self.callback.lock().unwrap() = Some(callback);
     }
 
     /// Set the callback of this subscription, replacing the callback that was
@@ -213,7 +216,7 @@ impl<T: Message> SubscriptionState<T, Node> {
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_async_callback<Args>(&self, callback: impl IntoAsyncSubscriptionCallback<T, Args>) {
         let callback = callback.into_async_subscription_callback();
-        *self.callback.lock().unwrap() = callback;
+        *self.callback.lock().unwrap() = Some(callback);
     }
 }
 
@@ -229,7 +232,7 @@ impl<T: Message, Payload: 'static + Send + Sync> SubscriptionState<T, Worker<Pay
         callback: impl IntoWorkerSubscriptionCallback<T, Payload, Args>,
     ) {
         let callback = callback.into_worker_subscription_callback();
-        *self.callback.lock().unwrap() = callback;
+        *self.callback.lock().unwrap() = Some(callback);
     }
 }
 
@@ -267,7 +270,7 @@ impl<'a, T: IntoPrimitiveOptions<'a>> From<T> for SubscriptionOptions<'a> {
 
 struct SubscriptionExecutable<T: Message, Payload> {
     handle: Arc<SubscriptionHandle>,
-    callback: Arc<Mutex<AnySubscriptionCallback<T, Payload>>>,
+    callback: Arc<Mutex<Option<AnySubscriptionCallback<T, Payload>>>>,
     commands: Arc<WorkerCommands>,
 }
 
@@ -281,10 +284,17 @@ where
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
         ready.for_basic()?;
-        self.callback
-            .lock()
-            .unwrap()
-            .execute(&self.handle, payload, &self.commands)
+        // Run the callback without holding the lock, so that it can replace itself.
+        let Some(mut callback) = self.callback.lock().unwrap().take() else {
+            return Ok(());
+        };
+        let result = callback.execute(&self.handle, payload, &self.commands);
+
+        let mut slot = self.callback.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(callback);
+        }
+        result
     }
 
     fn kind(&self) -> RclPrimitiveKind {
@@ -547,6 +557,80 @@ mod tests {
             assert!(executor.spin(SpinOptions::spin_once()).is_empty());
             assert!(start_time.elapsed() < std::time::Duration::from_secs(10));
         }
+    }
+
+    /// Publish until `done` is set by the callback under test. The executor spins
+    /// on its own thread so that a deadlock fails the test instead of hanging it.
+    fn spin_until_done(
+        mut executor: crate::Executor,
+        publisher: crate::Publisher<msg::Empty>,
+        done: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        std::thread::spawn(move || {
+            executor.spin(crate::SpinOptions::default().timeout(Duration::from_secs(10)))
+        });
+        let start = std::time::Instant::now();
+        while !done.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            publisher.publish(msg::Empty::default()).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn node_callback_can_replace_itself() -> Result<(), RclrsError> {
+        use crate::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node(&format!("test_replace_callback_{}", line!()))?;
+        let publisher = node.create_publisher("test_replace_node_callback")?;
+
+        let done = Arc::new(AtomicBool::new(false));
+        let slot: Arc<Mutex<Option<Subscription<msg::Empty>>>> = Arc::default();
+        let (inner_done, inner_slot) = (Arc::clone(&done), Arc::clone(&slot));
+        let subscription =
+            node.create_subscription("test_replace_node_callback", move |_: msg::Empty| {
+                if let Some(subscription) = &*inner_slot.lock().unwrap() {
+                    let done = Arc::clone(&inner_done);
+                    subscription
+                        .set_callback(move |_: msg::Empty| done.store(true, Ordering::Release));
+                }
+            })?;
+        *slot.lock().unwrap() = Some(subscription);
+
+        spin_until_done(executor, publisher, done);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_callback_can_replace_itself() -> Result<(), RclrsError> {
+        use crate::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node(&format!("test_replace_callback_{}", line!()))?;
+        let publisher = node.create_publisher("test_replace_worker_callback")?;
+        let worker = node.create_worker(());
+
+        let done = Arc::new(AtomicBool::new(false));
+        let slot: Arc<Mutex<Option<WorkerSubscription<msg::Empty, ()>>>> = Arc::default();
+        let (inner_done, inner_slot) = (Arc::clone(&done), Arc::clone(&slot));
+        let subscription =
+            worker.create_subscription("test_replace_worker_callback", move |_: msg::Empty| {
+                if let Some(subscription) = &*inner_slot.lock().unwrap() {
+                    let done = Arc::clone(&inner_done);
+                    subscription.set_worker_callback(move |_: msg::Empty| {
+                        done.store(true, Ordering::Release)
+                    });
+                }
+            })?;
+        *slot.lock().unwrap() = Some(subscription);
+
+        spin_until_done(executor, publisher, done);
+        Ok(())
     }
 
     #[test]
